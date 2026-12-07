@@ -81,6 +81,8 @@ class FAInferKernel {
     static constexpr uint32_t STACK_SLOTS = PRE_LAUNCH + 1;
     static constexpr uint32_t MAX_STACK_BLOCKS = MAX_KV_STACK_LEN / 128;
     static constexpr uint32_t SCORE_SLOT_ELEMENTS = Q_TILE_CEIL * MAX_KV_STACK_LEN;
+    static constexpr bool ENABLE_CAUSAL_Q_MMAD = true;
+    static constexpr bool TRIM_CAUSAL_Q = ENABLE_CAUSAL_Q_MMAD && MASK_TYPE == FaiKenel::MaskType::MASK_CAUSAL;
 
     struct StackDescriptor {
         uint64_t gmOffsetV;
@@ -140,6 +142,16 @@ class FAInferKernel {
     };
 
     __aicore__ inline FAInferKernel() {}
+
+    __aicore__ inline uint32_t GetQkL1N(uint32_t kDynNum)
+    {
+        uint32_t maxQKPL1Size = L1_MAX_SIZE - embedV * MAX_KV_STACK_LEN * sizeof(ElementV);
+        uint32_t maxQL1Size = Q_TILE_CEIL * kDynNum * sizeof(ElementQ);
+        uint32_t maxNDynNum =
+            ((maxQKPL1Size - maxQL1Size) / kDynNum / sizeof(ElementV) / DOUBLE_BUFFER) / NUM_32 * NUM_32;
+        uint32_t nDynNum = maxNDynNum < L1_MAX_N_NUM ? maxNDynNum : L1_MAX_N_NUM;
+        return L1_MAX_N_NUM % nDynNum != 0 ? RoundDown((nDynNum - 1U), NUM_32) : nDynNum;
+    }
 
     __aicore__ inline void operator()(FAIKernelParams const& params)
     {
@@ -285,13 +297,7 @@ class FAInferKernel {
 
         uint32_t kDynNum = RoundUp(embed, NUM_128);
         kDynNum = kDynNum < NUM_256 ? NUM_256 : kDynNum;
-        uint32_t maxQKPL1Size = L1_MAX_SIZE - embedV * MAX_KV_STACK_LEN * sizeof(ElementV);
-        uint32_t maxQL1Size = Q_TILE_CEIL * kDynNum * sizeof(ElementQ);
-        uint32_t maxNDynNum =
-            ((maxQKPL1Size - maxQL1Size) / kDynNum / sizeof(ElementV) / DOUBLE_BUFFER) / NUM_32 * NUM_32;
-
-        uint32_t nDynNum = maxNDynNum < L1_MAX_N_NUM ? maxNDynNum : L1_MAX_N_NUM;
-        nDynNum = L1_MAX_N_NUM % nDynNum != 0 ? RoundDown((nDynNum - 1), NUM_32) : nDynNum;
+        uint32_t nDynNum = GetQkL1N(kDynNum);
 
         uint32_t L1_QK_SIZE = BlockMmadQK::L1TileShape::M * kDynNum * sizeof(ElementQ);
         blockMmadQK.SetPingPongState(&pingPongState);
@@ -306,6 +312,11 @@ class FAInferKernel {
         blockMmadPV.init(resource, nDynNum, kPVDynNum, MAX_KV_STACK_LEN, L1_QK_SIZE);
 #endif
 #ifdef __DAV_C220_VEC__
+        if constexpr (TRIM_CAUSAL_Q) {
+            uint32_t kDynNum = RoundUp(embed, NUM_128);
+            kDynNum = kDynNum < NUM_256 ? NUM_256 : kDynNum;
+            qkL1NDynamic = GetQkL1N(kDynNum);
+        }
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
@@ -935,6 +946,8 @@ class FAInferKernel {
                 const bool isAppendBlock = appendKVFlag && (kvSIdx >= kvStartOld);
                 const bool doCopyback = isAppendBlock && (qSBlockIdx == (BIdx % curQSBlockNum));
                 const uint32_t kvSIdxLocal = isAppendBlock ? kvSIdx - kvStartOld : kvSIdx;
+                const uint32_t kvSStartIdx =
+                    isAppendBlock ? kvSeqlenOld + kvSIdxLocal * MAX_KV_STACK_LEN : kvSIdx * MAX_KV_STACK_LEN;
                 auto gQKSrc = isAppendBlock ? gKNew : gK;
                 const uint64_t qkSrcOffset = isAppendBlock ? gmOffsetKNew : gmOffsetK;
                 const uint64_t qkCacheOffset =
@@ -978,15 +991,19 @@ class FAInferKernel {
                 GemmCoord actualBlockShapeQK{rowNum, desc.stackSeqTile, embed};
                 LayoutS layOutS(rowNum, desc.stackSeqTile, stackSeqTilePad);
 #ifdef __DAV_C220_CUBE__
+                typename BlockMmadQK::CausalQRows causalQRows{
+                    static_cast<int64_t>(qSBlockIdx) * curQSBlockTile, static_cast<int64_t>(kvSStartIdx),
+                    static_cast<int64_t>(kvSeqlen) - static_cast<int64_t>(qSeqlen), qSBlockSize};
                 // Newkv blocks read the contiguous k_new tensor and write back
                 // into the cache (page-addressed when paged); old blocks read
                 // the cache via the page table.
                 if constexpr (PAGED_CACHE_FLAG) {
-                    blockMmadQK(gQ[gmOffsetQ], gQKSrc[qkSrcOffset], gS[gmOffsetS],
-                                isAppendBlock ? gBlockTable : gBlockTable[blockBOffset], layoutQTemp, layoutKTemp,
-                                layOutS, actualBlockShapeQK, kvSIdxLocal, kvSLoopNumTotal, pagedBlockSize, strideK,
-                                doCopyback, gK[gmOffsetK], qkCacheOffset, gBlockTable,
-                                isAppendBlock ? pagedBlockSize : 0U, static_cast<uint32_t>(blockBOffset));
+                    blockMmadQK.template operator()<TRIM_CAUSAL_Q>(
+                        gQ[gmOffsetQ], gQKSrc[qkSrcOffset], gS[gmOffsetS],
+                        isAppendBlock ? gBlockTable : gBlockTable[blockBOffset], layoutQTemp, layoutKTemp, layOutS,
+                        actualBlockShapeQK, kvSIdxLocal, kvSLoopNumTotal, pagedBlockSize, strideK, doCopyback,
+                        gK[gmOffsetK], qkCacheOffset, gBlockTable, isAppendBlock ? pagedBlockSize : 0U,
+                        static_cast<uint32_t>(blockBOffset), 0U, causalQRows);
                 } else {
                     // A group shares K. Keep its GEMM intact, concatenate the
                     // groups' score rows without padding in the workspace.
@@ -995,12 +1012,12 @@ class FAInferKernel {
                     GemmCoord segmentShapeQK{segRows, desc.stackSeqTile, embed};
                     for (uint32_t seg = 0; seg < segNum; ++seg) {
                         uint64_t kHeadOffset = static_cast<uint64_t>(seg) * kvHeadStrideK;
-                        blockMmadQK(gQ[gmOffsetQ + static_cast<uint64_t>(seg * segN) * qHeadStride],
-                                    gQKSrc[qkSrcOffset + kHeadOffset], gS[gmOffsetS + seg * segRows * stackSeqTilePad],
-                                    gBlockTable, layoutSegmentQ, layoutKTemp, layoutSegmentS, segmentShapeQK,
-                                    kvSIdxLocal, kvSLoopNumTotal, pagedBlockSize, strideK, doCopyback,
-                                    gK[gmOffsetK + kHeadOffset], qkCacheOffset, AscendC::GlobalTensor<int32_t>(), 0, 0,
-                                    seg * segL1Stride);
+                        blockMmadQK.template operator()<TRIM_CAUSAL_Q>(
+                            gQ[gmOffsetQ + static_cast<uint64_t>(seg * segN) * qHeadStride],
+                            gQKSrc[qkSrcOffset + kHeadOffset], gS[gmOffsetS + seg * segRows * stackSeqTilePad],
+                            gBlockTable, layoutSegmentQ, layoutKTemp, layoutSegmentS, segmentShapeQK, kvSIdxLocal,
+                            kvSLoopNumTotal, pagedBlockSize, strideK, doCopyback, gK[gmOffsetK + kHeadOffset],
+                            qkCacheOffset, AscendC::GlobalTensor<int32_t>(), 0, 0, seg * segL1Stride, causalQRows);
                     }
                 }
                 if (kvSIdx == kvEnd - 1) {
@@ -1012,8 +1029,6 @@ class FAInferKernel {
                 LayoutP layOutP(rowNum, desc.stackSeqTile, stackSeqTilePad);
                 LayoutMask layOutMask(COMP_TRIU_MASK_DIM_LEN, COMP_TRIU_MASK_DIM_LEN);
                 uint64_t gmOffsetP = gmOffsetS;
-                uint32_t kvSStartIdx =
-                    isAppendBlock ? kvSeqlenOld + kvSIdxLocal * MAX_KV_STACK_LEN : kvSIdx * MAX_KV_STACK_LEN;
                 uint32_t kvSEndIdx = kvSStartIdx + desc.stackSeqTile;
                 epilogueOnlineSoftmax.set_gmOffsetPret(gmOffsetPret + kvSStartIdx);
                 epilogueOnlineSoftmax.set_gmOffsetDrop(gmOffsetDrop + kvSStartIdx / 8);
@@ -1023,17 +1038,17 @@ class FAInferKernel {
                     bool doTriUMask = triUp < static_cast<int64_t>(kvSEndIdx - 1U);
                     if (doTriUMask) {
                         if constexpr (FLASH_DECODE_FLAG) {
-                            epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], gMask, layOutP, layOutS, layOutMask,
-                                                  actualBlockShapeQK, desc.firstStack, qSBlockSize, qNBlockSize,
-                                                  curStackTileMod, desc.taskStateSlot, qkReady, softmaxPingPongFlag,
-                                                  triUp, triDown, kvSStartIdx, kvSEndIdx, isSplitKV, qSBlockBaseIdx,
-                                                  qNBlockBaseIdx, qKSeqDiff, slopesBatchOffset);
+                            epilogueOnlineSoftmax.template operator()<TRIM_CAUSAL_Q>(
+                                gP[gmOffsetP], gS[gmOffsetS], gMask, layOutP, layOutS, layOutMask, actualBlockShapeQK,
+                                desc.firstStack, qSBlockSize, qNBlockSize, curStackTileMod, desc.taskStateSlot, qkReady,
+                                softmaxPingPongFlag, triUp, triDown, kvSStartIdx, kvSEndIdx, isSplitKV, qSBlockBaseIdx,
+                                qNBlockBaseIdx, qKSeqDiff, slopesBatchOffset, qkL1NDynamic);
                         } else {
-                            epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], gMask, layOutP, layOutS, layOutMask,
-                                                  actualBlockShapeQK, desc.firstStack, qSBlockSize, qNBlockSize,
-                                                  curStackTileMod, desc.taskStateSlot, qkReady, softmaxPingPongFlag,
-                                                  triUp, triDown, kvSStartIdx, kvSEndIdx, false, qSBlockBaseIdx,
-                                                  qNBlockBaseIdx, qKSeqDiff, slopesBatchOffset);
+                            epilogueOnlineSoftmax.template operator()<TRIM_CAUSAL_Q>(
+                                gP[gmOffsetP], gS[gmOffsetS], gMask, layOutP, layOutS, layOutMask, actualBlockShapeQK,
+                                desc.firstStack, qSBlockSize, qNBlockSize, curStackTileMod, desc.taskStateSlot, qkReady,
+                                softmaxPingPongFlag, triUp, triDown, kvSStartIdx, kvSEndIdx, false, qSBlockBaseIdx,
+                                qNBlockBaseIdx, qKSeqDiff, slopesBatchOffset, qkL1NDynamic);
                         }
                     } else {
                         uint32_t lastNoMaskTile;
@@ -1255,6 +1270,7 @@ class FAInferKernel {
     uint32_t groupSize;
     bool fusedTask;
     uint32_t taskCoreNum;
+    uint32_t qkL1NDynamic = 0;
 
     Arch::Resource<ArchTag> resource;
     Arch::CrossCoreFlag qkReady{QK_READY_ID};

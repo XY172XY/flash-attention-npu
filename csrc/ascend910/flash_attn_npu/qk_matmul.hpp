@@ -79,8 +79,53 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
     static constexpr uint32_t COORD_DIM2 = 2;
     static constexpr uint32_t ND2NZ_SRC_D_LIMIT = 65535U;
     static constexpr bool SPLIT_Q_HEADS = DispatchPolicy::ND2NZ_SPLIT_HEADS;
+    static constexpr uint32_t MAX_M_SEGMENTS = (L0TileShape::M + BLOCK_SIZE - 1U) / BLOCK_SIZE;
 
     static_assert(std::is_same_v<LayoutC, layout::RowMajor>, "LayoutC only support RowMajor yet!");
+
+    struct CausalQRows {
+        int64_t qTokenStart = 0;
+        int64_t kStackStart = 0;
+        int64_t seqDiff = 0;
+        uint32_t qSBlockSize = 0;
+    };
+
+    struct MSegment {
+        uint32_t mStart;
+        uint32_t mActual;
+        uint32_t mAligned;
+        uint32_t cOffset;
+    };
+
+    __aicore__ inline uint32_t BuildMSegments(MSegment (&segments)[MAX_M_SEGMENTS], uint32_t mActual,
+                                              uint32_t qSBlockSize, uint32_t qLocalMin, uint32_t nActual)
+    {
+        uint32_t segmentCount = 0;
+        uint32_t blockCount = CeilDiv(mActual, BLOCK_SIZE);
+        for (uint32_t blockIdx = 0; blockIdx < blockCount; ++blockIdx) {
+            uint32_t blockStart = blockIdx * BLOCK_SIZE;
+            uint32_t blockEnd = AscendC::Std::min(blockStart + BLOCK_SIZE, mActual);
+            bool keepBlock =
+                blockStart / qSBlockSize != (blockEnd - 1U) / qSBlockSize || (blockEnd - 1U) % qSBlockSize >= qLocalMin;
+            if (!keepBlock) {
+                continue;
+            }
+            if (segmentCount == 0U ||
+                segments[segmentCount - 1U].mStart + segments[segmentCount - 1U].mActual != blockStart) {
+                segments[segmentCount++] = {blockStart, blockEnd - blockStart, 0U, 0U};
+            } else {
+                segments[segmentCount - 1U].mActual = blockEnd - segments[segmentCount - 1U].mStart;
+            }
+        }
+        uint32_t cOffset = 0;
+        uint32_t nAligned = RoundUp(nActual, BLOCK_SIZE);
+        for (uint32_t segmentIdx = 0; segmentIdx < segmentCount; ++segmentIdx) {
+            segments[segmentIdx].mAligned = RoundUp(segments[segmentIdx].mActual, BLOCK_SIZE);
+            segments[segmentIdx].cOffset = cOffset;
+            cOffset += segments[segmentIdx].mAligned * nAligned;
+        }
+        return segmentCount;
+    }
 
     __aicore__ inline BlockMmad() {}
 
@@ -218,15 +263,14 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
         }
     }
 
-    __aicore__ inline void operator()(AscendC::GlobalTensor<ElementA> gA, AscendC::GlobalTensor<ElementB> gB,
-                                      AscendC::GlobalTensor<ElementC> gC, AscendC::GlobalTensor<int32_t> gBlockTable,
-                                      LayoutA layoutA, LayoutB layoutB, LayoutC layoutC, GemmCoord actualOriShape,
-                                      uint32_t nIdx, uint32_t nLoop, uint32_t blockSize, uint32_t strideKV,
-                                      bool doCopyback = false,
-                                      AscendC::GlobalTensor<ElementB> gBCache = AscendC::GlobalTensor<ElementB>(),
-                                      uint64_t cacheRowBase = 0,
-                                      AscendC::GlobalTensor<int32_t> gCacheTable = AscendC::GlobalTensor<int32_t>(),
-                                      uint32_t cachePageSize = 0, uint32_t cacheTableBase = 0, uint32_t qL1Offset = 0)
+    template <bool TRIM_CAUSAL_Q = false>
+    __aicore__ inline void operator()(
+        AscendC::GlobalTensor<ElementA> gA, AscendC::GlobalTensor<ElementB> gB, AscendC::GlobalTensor<ElementC> gC,
+        AscendC::GlobalTensor<int32_t> gBlockTable, LayoutA layoutA, LayoutB layoutB, LayoutC layoutC,
+        GemmCoord actualOriShape, uint32_t nIdx, uint32_t nLoop, uint32_t blockSize, uint32_t strideKV,
+        bool doCopyback = false, AscendC::GlobalTensor<ElementB> gBCache = AscendC::GlobalTensor<ElementB>(),
+        uint64_t cacheRowBase = 0, AscendC::GlobalTensor<int32_t> gCacheTable = AscendC::GlobalTensor<int32_t>(),
+        uint32_t cachePageSize = 0, uint32_t cacheTableBase = 0, uint32_t qL1Offset = 0, CausalQRows causalQRows = {})
     {
         (void)doCopyback;
         (void)gBCache;
@@ -234,6 +278,7 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
         (void)gCacheTable;
         (void)cachePageSize;
         (void)cacheTableBase;
+        (void)causalQRows;
         // Append-KV writeback state, consumed by writebackK below.
         appendDoCopyback = doCopyback;
         appendGBCache = gBCache;
@@ -321,8 +366,42 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
             }
             uint32_t mL0Loop = CeilDiv(mActual, L0TileShape::M);
             uint32_t kL0Loop = CeilDiv(kActual, L0TileShape::K);
+            bool trimRows = false;
+            uint32_t qLocalMin = 0;
+            if constexpr (TRIM_CAUSAL_Q) {
+                bool supportedShape = causalQRows.qSBlockSize != 0U && mActual <= L0TileShape::M &&
+                                      mActual % causalQRows.qSBlockSize == 0U && L0TileShape::M % BLOCK_SIZE == 0U;
+                if (supportedShape) {
+                    int64_t kStart = causalQRows.kStackStart + static_cast<int64_t>(nL1Idx) * l1NDynamic;
+                    int64_t cutoff = kStart - causalQRows.seqDiff - causalQRows.qTokenStart;
+                    qLocalMin = static_cast<uint32_t>(AscendC::Std::min(AscendC::Std::max(cutoff, int64_t{0}),
+                                                                        static_cast<int64_t>(causalQRows.qSBlockSize)));
+                    trimRows = qLocalMin != 0U;
+                    if (qLocalMin == causalQRows.qSBlockSize) {
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1KPingPongFlag);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1KPingPongFlag);
+                        continue;
+                    }
+                }
+            }
             for (uint32_t mL0Idx = 0; mL0Idx < mL0Loop; mL0Idx++) {
                 uint32_t mL0Actual = (mL0Idx < mL0Loop - 1U) ? L0TileShape::M : (mActual - mL0Idx * L0TileShape::M);
+                MSegment segments[MAX_M_SEGMENTS];
+                uint32_t segmentCount = 0;
+                if constexpr (TRIM_CAUSAL_Q) {
+                    if (trimRows) {
+                        segmentCount = BuildMSegments(segments, mL0Actual, causalQRows.qSBlockSize, qLocalMin, nActual);
+                        if (segmentCount == 0U) {
+                            trimRows = false;
+                        } else {
+                            uint32_t cEnd = segments[segmentCount - 1U].cOffset +
+                                            segments[segmentCount - 1U].mAligned * RoundUp(nActual, BLOCK_SIZE);
+                            if (cEnd * sizeof(ElementAccumulator) > L0C_PINGPONG_BUF_SIZE) {
+                                trimRows = false;
+                            }
+                        }
+                    }
+                }
                 l0CPingPongFlag = pingPongState->l0CPingPongFlag;
                 pingPongState->l0CPingPongFlag = 1U - pingPongState->l0CPingPongFlag;
                 AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(l0CPingPongFlag);
@@ -354,17 +433,38 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
                     AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
                     bool initMmad = (kL0Idx == 0U);
                     uint32_t mL0Align = (mL0Actual + BLOCK_SIZE - 1U) / BLOCK_SIZE * BLOCK_SIZE;
-                    tileMmad(l0CTensor[l0CPingPongFlag], l0ATensor[l0ABPingPongFlag], l0BTensor[l0ABPingPongFlag],
-                             mL0Align, nActual, kL0Actual, initMmad);
+                    if (trimRows) {
+                        for (uint32_t segmentIdx = 0; segmentIdx < segmentCount; ++segmentIdx) {
+                            const MSegment& segment = segments[segmentIdx];
+                            auto aOffset = layoutAInL0.GetOffset(MatrixCoord(segment.mStart, 0));
+                            tileMmad(l0CTensor[l0CPingPongFlag][segment.cOffset], l0ATensor[l0ABPingPongFlag][aOffset],
+                                     l0BTensor[l0ABPingPongFlag], segment.mAligned, nActual, kL0Actual, initMmad);
+                        }
+                    } else {
+                        tileMmad(l0CTensor[l0CPingPongFlag], l0ATensor[l0ABPingPongFlag], l0BTensor[l0ABPingPongFlag],
+                                 mL0Align, nActual, kL0Actual, initMmad);
+                    }
                     AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0ABPingPongFlag);
                     AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0ABPingPongFlag + 2U);
                 }
                 AscendC::SetFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
-                MatrixCoord gmCTileCoord{mL0Idx * L0TileShape::M, nL1Idx * l1NDynamic};
-                LayoutC layoutCTile = layoutC.GetTileLayout(MakeCoord(mL0Actual, nActual));
-                auto layoutInL0C = LayoutCInL0::MakeLayoutInL0C(MakeCoord(mL0Actual, nActual));
-                copyL0CToGm(gC[layoutC.GetOffset(gmCTileCoord)], l0CTensor[l0CPingPongFlag], layoutCTile, layoutInL0C);
+                if (trimRows) {
+                    for (uint32_t segmentIdx = 0; segmentIdx < segmentCount; ++segmentIdx) {
+                        const MSegment& segment = segments[segmentIdx];
+                        MatrixCoord gmCTileCoord{mL0Idx * L0TileShape::M + segment.mStart, nL1Idx * l1NDynamic};
+                        LayoutC layoutCTile = layoutC.GetTileLayout(MakeCoord(segment.mActual, nActual));
+                        auto layoutInL0C = LayoutCInL0::MakeLayoutInL0C(MakeCoord(segment.mActual, nActual));
+                        copyL0CToGm(gC[layoutC.GetOffset(gmCTileCoord)], l0CTensor[l0CPingPongFlag][segment.cOffset],
+                                    layoutCTile, layoutInL0C);
+                    }
+                } else {
+                    MatrixCoord gmCTileCoord{mL0Idx * L0TileShape::M, nL1Idx * l1NDynamic};
+                    LayoutC layoutCTile = layoutC.GetTileLayout(MakeCoord(mL0Actual, nActual));
+                    auto layoutInL0C = LayoutCInL0::MakeLayoutInL0C(MakeCoord(mL0Actual, nActual));
+                    copyL0CToGm(gC[layoutC.GetOffset(gmCTileCoord)], l0CTensor[l0CPingPongFlag], layoutCTile,
+                                layoutInL0C);
+                }
                 AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0CPingPongFlag);
             }
         }
